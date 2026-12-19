@@ -1,0 +1,67 @@
+name: Publicar APK assinado
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'staging/**'
+      - '.github/workflows/publish-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Montar e conferir APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cat staging/parts/part-* > dist/DHLPhotography.apk
+          cp staging/update.json dist/update.json
+          python3 - <<'PYTHON'
+          import hashlib, json
+          from pathlib import Path
+          m = json.loads(Path("dist/update.json").read_text())
+          apk = Path("dist/DHLPhotography.apk")
+          assert apk.stat().st_size == m["size"], "Tamanho do APK incorreto"
+          assert hashlib.sha256(apk.read_bytes()).hexdigest() == m["sha256"], "Hash do APK incorreto"
+          assert isinstance(m["versionCode"], int) and 1000 <= m["versionCode"] <= 2100000000
+          PYTHON
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
+          "$APKSIGNER" verify --verbose --print-certs dist/DHLPhotography.apk > "$RUNNER_TEMP/dhl-certificate.txt"
+          python3 - <<'PYTHON'
+          import re, os
+          from pathlib import Path
+          expected = "9c96632e66329fde9817b6f986966e25d070effda69dbd0b0b6f3afcde4abacf"
+          output = Path(os.environ["RUNNER_TEMP"], "dhl-certificate.txt").read_text()
+          fingerprints = re.findall(r"certificate SHA-256 digest: ([0-9a-fA-F]+)", output)
+          assert expected in [x.lower() for x in fingerprints], "Certificado incorreto"
+          PYTHON
+
+      - name: Publicar arquivos da versão
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CODE="$(python3 -c 'import json; print(json.load(open("dist/update.json"))["versionCode"])')"
+          NAME="$(python3 -c 'import json; print(json.load(open("dist/update.json"))["versionName"])')"
+          TAG="v$CODE"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Versão $TAG já publicada; sem sobrescrever arquivos."
+          else
+            gh release create "$TAG" dist/DHLPhotography.apk dist/update.json \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "DHL Photography $NAME" \
+              --notes "Versão assinada e verificada do aplicativo." --latest
+          fi
